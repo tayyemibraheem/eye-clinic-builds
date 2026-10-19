@@ -1,0 +1,127 @@
+name: Build Eye Clinic (Windows)
+
+# This public repo only builds. The source is private (MrTayyem/eye-clinic) and is checked out
+# with a read-only deploy key (secret SOURCE_DEPLOY_KEY). Public repo = free Actions minutes and a
+# public release feed for the app's "Check for updates" button.
+#
+# Started from the Mac with scripts/release.sh (or by hand: Actions → Run workflow).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source tag/branch/commit to build (e.g. app-v0.1.0 or main)'
+        required: true
+        default: main
+      publish:
+        description: 'Publish a GitHub Release (installs + update feed). Off = test build only.'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Test, build, smoke-test${{ inputs.publish && ', release' || '' }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: MrTayyem/eye-clinic
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Data-layer tests (patients, exams, search, backups, migrations)
+        run: cargo test -p clinic-core
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build app + installer (signed update files)
+        run: npm run tauri build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Collect files
+        id: collect
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force out | Out-Null
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw "installer not produced" }
+          Copy-Item $setup.FullName "out/EyeClinic-Setup-$version-x64.exe"
+          if (-not (Test-Path "$($setup.FullName).sig")) { throw "update signature not produced (signing secrets missing?)" }
+          Copy-Item "$($setup.FullName).sig" "out/EyeClinic-Setup-$version-x64.exe.sig"
+          Get-ChildItem out | Format-Table Name, Length
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Smoke test (install → launch → database created → uninstall keeps data)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem out/EyeClinic-Setup-*.exe | Select-Object -First 1
+          Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait
+          $dir = Join-Path $env:LOCALAPPDATA 'Eye Clinic'
+          $exe = Join-Path $dir 'eye-clinic.exe'
+          if (-not (Test-Path $exe)) { throw "app not installed at $exe" }
+          $p = Start-Process -FilePath $exe -PassThru
+          $db = Join-Path $env:APPDATA 'app.eyeclinic.records\clinic.db'
+          $ok = $false
+          for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Seconds 1; if (Test-Path $db) { $ok = $true; break } }
+          if (-not $ok) { throw "database was not created at $db" }
+          Start-Sleep -Seconds 3
+          if ($p.HasExited) { throw "app exited on its own (exit code $($p.ExitCode))" }
+          Write-Host "App running, database at $db"
+          Stop-Process -Id $p.Id -Force
+          Start-Sleep -Seconds 2
+          Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path $exe) { throw "app still present after uninstall" }
+          if (-not (Test-Path $db)) { throw "uninstall deleted patient data!" }
+          Write-Host "Uninstall OK, patient data kept"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.publish }}
+        continue-on-error: true
+        with:
+          name: eye-clinic-${{ steps.collect.outputs.version }}-windows
+          path: out/*
+          retention-days: 3
+
+      - name: Publish release + update feed
+        if: ${{ inputs.publish }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = '${{ steps.collect.outputs.version }}'
+          $tag = "app-v$v"
+          $setupName = "EyeClinic-Setup-$v-x64.exe"
+          $sig = (Get-Content "out/$setupName.sig" -Raw).Trim()
+          $latest = @{
+            version = $v
+            notes = "Eye Clinic $v"
+            pub_date = (Get-Date).ToUniversalTime().ToString('o')
+            platforms = @{ 'windows-x86_64' = @{ signature = $sig; url = "https://github.com/${{ github.repository }}/releases/download/$tag/$setupName" } }
+          } | ConvertTo-Json -Depth 5
+          Set-Content out/latest.json $latest
+          $notes = "Windows installer for Eye Clinic $v.`n`nDownload **$setupName** and run it. Windows SmartScreen may warn the first time (the app isn't code-signed yet): click **More info → Run anyway**.`n`nAlready installed? Use **Settings → About → Check for updates** inside the app."
+          gh release create $tag (Get-ChildItem out/*).FullName --repo ${{ github.repository }} --title "Eye Clinic $v" --notes $notes --latest
