@@ -16,6 +16,10 @@ on:
         description: 'Publish a GitHub Release (installs + update feed). Off = test build only.'
         type: boolean
         default: false
+      test_channel:
+        description: 'Put this build on the TEST update channel (only PCs with "Test updates" on see it). Ignored when publish is on.'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -125,3 +129,39 @@ jobs:
           Set-Content out/latest.json $latest
           $notes = "Windows installer for Eye Clinic $v.`n`nDownload **$setupName** and run it. Windows SmartScreen may warn the first time (the app isn't code-signed yet): click **More info → Run anyway**.`n`nAlready installed? Use **Settings → About → Check for updates** inside the app."
           gh release create $tag (Get-ChildItem out/*).FullName --repo ${{ github.repository }} --title "Eye Clinic $v" --notes $notes --latest
+
+      - name: Publish to the test update channel (pre-release, never "latest")
+        if: ${{ inputs.test_channel && !inputs.publish }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $repo = '${{ github.repository }}'
+          $v = '${{ steps.collect.outputs.version }}'
+          $tag = 'test-channel'
+          $setupName = "EyeClinic-Setup-$v-x64.exe"
+          $sig = (Get-Content "out/$setupName.sig" -Raw).Trim()
+          $latest = @{
+            version = $v
+            notes = "Test build $v"
+            pub_date = (Get-Date).ToUniversalTime().ToString('o')
+            platforms = @{ 'windows-x86_64' = @{ signature = $sig; url = "https://github.com/$repo/releases/download/$tag/$setupName" } }
+          } | ConvertTo-Json -Depth 5
+          Set-Content out/latest.json $latest
+          $notes = "Test builds only. Not for clinic PCs. Seen only by apps with Settings → About → Test updates turned on."
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $repo --prerelease --latest=false --title "Test channel (not for clinics)" --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw "couldn't create the test channel" }
+          } else {
+            gh release edit $tag --repo $repo --prerelease --latest=false --notes $notes
+          }
+          foreach ($a in (gh release view $tag --repo $repo --json assets -q '.assets[].name')) {
+            if ($a) { gh release delete-asset $tag $a --repo $repo -y }
+          }
+          gh release upload $tag (Get-ChildItem out/*).FullName --repo $repo --clobber
+          if ($LASTEXITCODE -ne 0) { throw "upload failed" }
+          # Safety: the public feed must still point at a real release, never at the test channel.
+          $public = gh api "repos/$repo/releases/latest" -q .tag_name
+          if ($public -eq $tag) { throw "DANGER: the test channel became the public latest release" }
+          Write-Host "Test channel now offers $v. Public latest is still $public."
